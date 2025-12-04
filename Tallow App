@@ -1,0 +1,662 @@
+import SwiftUI
+import AVFoundation
+import Combine
+
+// MARK: - Color Extensions
+extension Color {
+    static let hunterGreen = Color(red: 0x35 / 255, green: 0x5E / 255, blue: 0x3B / 255)
+}
+
+// MARK: - Data Models
+struct NutritionInfo: Identifiable {
+    let id = UUID()
+    let name: String
+    let calories: Int
+    let protein: Double
+    let carbs: Double
+    let fat: Double
+    let barcode: String
+}
+
+class NutritionDatabase {
+    // Sample database - in a real app, this would connect to an API
+    static let shared = NutritionDatabase()
+    
+    var items: [String: NutritionInfo] = [
+        "0049000000443": NutritionInfo(name: "Coca-Cola", calories: 140, protein: 0, carbs: 39, fat: 0, barcode: "0049000000443"),
+        "0028400047685": NutritionInfo(name: "Doritos Nacho Cheese", calories: 150, protein: 2, carbs: 18, fat: 8, barcode: "0028400047685"),
+        "00538930": NutritionInfo(name: "Greek Yogurt", calories: 120, protein: 15, carbs: 9, fat: 0, barcode: "0011110813428")
+        // Add more sample items as needed
+    ]
+    
+    func getInfo(for barcode: String) -> NutritionInfo? {
+        return items[barcode]
+    }
+}
+
+// MARK: - Camera Scanner
+class BarcodeScannerViewModel: NSObject, ObservableObject, AVCaptureMetadataOutputObjectsDelegate {
+    @Published var scannedCode: String?
+    @Published var error: Error?
+    @Published var isScanning = false
+    @Published var cameraPermissionGranted = false
+    @Published var showProductNotFoundAlert = false
+    @Published var lastScannedCode = ""
+    @Published var showScanner = false // Add control for the sheet
+    
+    var captureSession: AVCaptureSession?
+    private let metadataOutput = AVCaptureMetadataOutput()
+    private var setupComplete = false
+    
+    override init() {
+        super.init()
+        // Don't automatically set up - wait until needed
+    }
+    
+    func prepareCamera() {
+        if !setupComplete {
+            checkCameraPermission()
+        }
+    }
+    
+    func checkCameraPermission() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            self.cameraPermissionGranted = true
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.setupCaptureSession()
+            }
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    self?.cameraPermissionGranted = granted
+                }
+                if granted {
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        self?.setupCaptureSession()
+                    }
+                }
+            }
+        default:
+            DispatchQueue.main.async { [weak self] in
+                self?.cameraPermissionGranted = false
+                self?.error = NSError(domain: "BarcodeScannerError", code: 0, userInfo: [NSLocalizedDescriptionKey: "Camera permission denied"])
+            }
+        }
+    }
+    
+    func setupCaptureSession() {
+        // Only set up once
+        if setupComplete {
+            return
+        }
+        
+        let captureSession = AVCaptureSession()
+        
+        // Use a specific device type if possible
+        guard let videoCaptureDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+            DispatchQueue.main.async { [weak self] in
+                self?.error = NSError(domain: "BarcodeScannerError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not find a camera device"])
+            }
+            return
+        }
+        
+        // Configure for higher quality
+        do {
+            try videoCaptureDevice.lockForConfiguration()
+            if videoCaptureDevice.isAutoFocusRangeRestrictionSupported {
+                videoCaptureDevice.autoFocusRangeRestriction = .near
+            }
+            if videoCaptureDevice.isFocusModeSupported(.continuousAutoFocus) {
+                videoCaptureDevice.focusMode = .continuousAutoFocus
+            }
+            videoCaptureDevice.unlockForConfiguration()
+        } catch {
+            print("Could not configure device: \(error.localizedDescription)")
+        }
+        
+        // Create video input
+        guard let videoInput = try? AVCaptureDeviceInput(device: videoCaptureDevice) else {
+            DispatchQueue.main.async { [weak self] in
+                self?.error = NSError(domain: "BarcodeScannerError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create video input"])
+            }
+            return
+        }
+        
+        // Begin configuring the session
+        captureSession.beginConfiguration()
+        
+        // Add input
+        if captureSession.canAddInput(videoInput) {
+            captureSession.addInput(videoInput)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.error = NSError(domain: "BarcodeScannerError", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not add video input to session"])
+            }
+            captureSession.commitConfiguration()
+            return
+        }
+        
+        // Add output
+        if captureSession.canAddOutput(metadataOutput) {
+            captureSession.addOutput(metadataOutput)
+            
+            // Configure metadata output AFTER adding to session
+            metadataOutput.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+            if metadataOutput.availableMetadataObjectTypes.contains(.ean13) {
+                metadataOutput.metadataObjectTypes = [.ean8, .ean13, .pdf417, .qr, .code128, .code39, .code93, .upce]
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.error = NSError(domain: "BarcodeScannerError", code: 4, userInfo: [NSLocalizedDescriptionKey: "Could not add metadata output to session"])
+            }
+            captureSession.commitConfiguration()
+            return
+        }
+        
+        // Set session preset for higher resolution if supported
+        if captureSession.canSetSessionPreset(.high) {
+            captureSession.sessionPreset = .high
+        }
+        
+        // Commit configuration
+        captureSession.commitConfiguration()
+        
+        // Set properties
+        self.captureSession = captureSession
+        self.setupComplete = true
+        
+        print("Camera setup completed successfully")
+    }
+    
+    func startScanning() {
+        isScanning = true
+        // Always start the capture session on a background thread
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.captureSession?.startRunning()
+        }
+    }
+    
+    func stopScanning() {
+        isScanning = false
+        // Also stop the session on a background thread
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.captureSession?.stopRunning()
+        }
+    }
+    
+    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
+        if let metadataObject = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+           let stringValue = metadataObject.stringValue {
+            scannedCode = stringValue
+            
+            // Check if the code exists in the database
+            if NutritionDatabase.shared.getInfo(for: stringValue) == nil {
+                // Product not found, dismiss the sheet first, then show alert
+                DispatchQueue.main.async { [weak self] in
+                    self?.isScanning = false // Stop scanning to prevent freezing
+                    self?.lastScannedCode = stringValue
+                    self?.showScanner = false // Dismiss the sheet first
+                    
+                    // Wait for sheet to dismiss, then show alert
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                        self?.showProductNotFoundAlert = true
+                    }
+                }
+            } else {
+                // Product found, continue with normal flow
+                stopScanning()
+            }
+        }
+    }
+}
+
+struct CameraScannerView: UIViewRepresentable {
+    @ObservedObject var viewModel: BarcodeScannerViewModel
+    
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: UIScreen.main.bounds)
+        
+        guard let captureSession = viewModel.captureSession else {
+            return view
+        }
+        
+        let previewLayer = AVCaptureVideoPreviewLayer(session: captureSession)
+        previewLayer.frame = view.layer.bounds
+        previewLayer.videoGravity = .resizeAspectFill
+        view.layer.addSublayer(previewLayer)
+        
+        // Store the preview layer in the context for later updates
+        context.coordinator.previewLayer = previewLayer
+        
+        return view
+    }
+    
+    func updateUIView(_ uiView: UIView, context: Context) {
+        // Update the frame when the view updates
+        context.coordinator.previewLayer?.frame = uiView.layer.bounds
+    }
+    
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+    
+    class Coordinator {
+        var previewLayer: AVCaptureVideoPreviewLayer?
+    }
+}
+
+// MARK: - Views
+struct ContentView: View {
+    @StateObject private var scannerViewModel = BarcodeScannerViewModel()
+    @State private var selectedTab = 0
+    @State private var scannedItem: NutritionInfo?
+    
+    var body: some View {
+        TabView(selection: $selectedTab) {
+            MainPageView(scannerViewModel: scannerViewModel, scannedItem: $scannedItem, selectedTab: $selectedTab)
+                .tag(0)
+            
+            NutritionPageView(scannedItem: $scannedItem)
+                .tag(1)
+        }
+        .tabViewStyle(.page)
+        .indexViewStyle(.page(backgroundDisplayMode: .never)) // hide page dots
+        #if compiler(>=5.9) && canImport(SwiftUI)
+        // iOS 17+ syntax
+        .onChange(of: scannerViewModel.scannedCode) { oldValue, newValue in
+            if let code = newValue {
+                // The product check is now handled in the metadataOutput delegate
+                if let item = NutritionDatabase.shared.getInfo(for: code) {
+                    scannedItem = item
+                    scannerViewModel.isScanning = false  // Stop scanning
+                    scannerViewModel.showScanner = false // Close scanner sheet
+                    
+                    // Switch to nutrition page
+                    selectedTab = 1
+                }
+                // else case handled in the metadataOutput delegate
+            }
+        }
+        #else
+        // Pre-iOS 17 syntax
+        .onChange(of: scannerViewModel.scannedCode) { newValue in
+            if let code = newValue {
+                // The product check is now handled in the metadataOutput delegate
+                if let item = NutritionDatabase.shared.getInfo(for: code) {
+                    scannedItem = item
+                    scannerViewModel.isScanning = false  // Stop scanning
+                    scannerViewModel.showScanner = false // Close scanner sheet
+                    
+                    // Switch to nutrition page
+                    selectedTab = 1
+                }
+                // else case handled in the metadataOutput delegate
+            }
+        }
+        #endif
+    }
+}
+
+struct MainPageView: View {
+    @ObservedObject var scannerViewModel: BarcodeScannerViewModel
+    @Binding var scannedItem: NutritionInfo?
+    @Binding var selectedTab: Int
+    @State private var isTorchOn = false
+    
+    var body: some View {
+        ZStack {
+            Color.hunterGreen
+                .ignoresSafeArea()
+            
+            // Profile icon at top-right
+            VStack {
+                HStack {
+                    Spacer()
+                    Image(systemName: "person.circle.fill")
+                        .resizable()
+                        .frame(width: 40, height: 40)
+                        .foregroundColor(.white)
+                        .padding()
+                }
+                Spacer()
+            }
+            
+            // Tallow text near top center
+            VStack {
+                Text("Tallow")
+                    .font(.system(size: 48, weight: .bold, design: .rounded))
+                    .foregroundColor(.white)
+                    .shadow(color: .black.opacity(0.6), radius: 4, x: 2, y: 2)
+                    .overlay(
+                        Text("Tallow")
+                            .font(.system(size: 48, weight: .bold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.3))
+                            .offset(x: 1, y: 1)
+                    )
+                    .padding(.top, 80)
+                
+                Spacer().frame(height: 40)
+                
+                Button(action: {
+                    // Prepare camera before showing scanner
+                    scannerViewModel.prepareCamera()
+                    // Short delay to ensure setup has started
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        scannerViewModel.showScanner = true
+                    }
+                }) {
+                    HStack {
+                        Image(systemName: "barcode.viewfinder")
+                            .font(.system(size: 24))
+                        Text("Scan Barcode")
+                            .font(.headline)
+                    }
+                    .foregroundColor(.hunterGreen)
+                    .padding()
+                    .background(Color.white)
+                    .cornerRadius(10)
+                    .shadow(radius: 5)
+                }
+                
+                Spacer()
+                
+                Text("Swipe left for nutrition info")
+                    .foregroundColor(.white.opacity(0.7))
+                    .padding(.bottom, 40)
+            }
+            
+            // Globe icon at bottom
+            VStack {
+                Spacer()
+                Image(systemName: "globe")
+                    .imageScale(.large)
+                    .foregroundStyle(.white)
+                    .padding(.bottom)
+            }
+        }
+        .sheet(isPresented: $scannerViewModel.showScanner) {
+            ZStack {
+                Color.black.edgesIgnoringSafeArea(.all)
+                
+                // Always show the camera view, and let it handle its own visibility
+                CameraScannerView(viewModel: scannerViewModel)
+                    .edgesIgnoringSafeArea(.all)
+                
+                // Add a semi-transparent barcode targeting frame
+                Rectangle()
+                    .stroke(Color.white, lineWidth: 3)
+                    .frame(width: 250, height: 150)
+                    .background(Color.clear)
+                
+                VStack {
+                    HStack {
+                        Button(action: {
+                            scannerViewModel.stopScanning()
+                            scannerViewModel.showScanner = false
+                        }) {
+                            Image(systemName: "xmark")
+                                .font(.title)
+                                .foregroundColor(.white)
+                                .padding()
+                                .background(Circle().fill(Color.black.opacity(0.5)))
+                        }
+                        
+                        Spacer()
+                        
+                        // Add a torch/flashlight button
+                        Button(action: {
+                            toggleTorch()
+                        }) {
+                            Image(systemName: isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                                .font(.title)
+                                .foregroundColor(.white)
+                                .padding()
+                                .background(Circle().fill(Color.black.opacity(0.5)))
+                        }
+                    }
+                    .padding()
+                    
+                    Spacer()
+                    
+                    Text("Position barcode within frame")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                        .padding()
+                        .background(Color.black.opacity(0.5))
+                        .cornerRadius(10)
+                }
+            }
+            .onAppear {
+                // Allow a brief delay for the view to fully appear before starting the camera
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    scannerViewModel.startScanning()
+                }
+            }
+            .onDisappear {
+                scannerViewModel.stopScanning()
+                // Reset the scanned code when the scanner is dismissed
+                scannerViewModel.scannedCode = nil
+            }
+        }
+        // Move alert to the MainPageView, not the sheet
+        .alert(isPresented: $scannerViewModel.showProductNotFoundAlert) {
+            Alert(
+                title: Text("Product Not Found"),
+                message: Text("We couldn't find nutritional information for barcode: \(scannerViewModel.lastScannedCode). Please try another product."),
+                dismissButton: .default(Text("OK"), action: {
+                    // Reset scanner for next scan
+                    scannerViewModel.scannedCode = nil
+                    // Allow user to scan again if they want
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        scannerViewModel.showScanner = true
+                    }
+                })
+            )
+        }
+    }
+    
+    // Function to toggle device torch - moved outside of body
+    private func toggleTorch() {
+        guard let device = AVCaptureDevice.default(for: .video) else { return }
+        
+        if device.hasTorch {
+            do {
+                try device.lockForConfiguration()
+                
+                if device.torchMode == .on {
+                    device.torchMode = .off
+                    isTorchOn = false
+                } else {
+                    try device.setTorchModeOn(level: 1.0)
+                    isTorchOn = true
+                }
+                
+                device.unlockForConfiguration()
+            } catch {
+                print("Torch could not be used: \(error.localizedDescription)")
+            }
+        }
+    }
+}
+
+struct NutritionPageView: View {
+    @Binding var scannedItem: NutritionInfo?
+    
+    var body: some View {
+        ZStack {
+            Color.white
+                .ignoresSafeArea()
+            
+            VStack(alignment: .leading, spacing: 20) {
+                Text("Nutrition")
+                    .font(.system(size: 40, weight: .bold, design: .rounded))
+                    .foregroundColor(.hunterGreen)
+                    .padding(.top, 50)
+                
+                if let item = scannedItem {
+                    VStack(alignment: .leading, spacing: 25) {
+                        HStack {
+                            Text(item.name)
+                                .font(.title)
+                                .fontWeight(.bold)
+                            
+                            Spacer()
+                            
+                            Text("Barcode: \(item.barcode)")
+                                .font(.caption)
+                                .foregroundColor(.gray)
+                        }
+                        
+                        HStack {
+                            VStack(alignment: .center) {
+                                Text("\(item.calories)")
+                                    .font(.system(size: 32, weight: .bold))
+                                Text("Calories")
+                                    .font(.caption)
+                            }
+                            .frame(maxWidth: .infinity)
+                            
+                            Divider().frame(height: 50)
+                            
+                            VStack(alignment: .center) {
+                                Text("\(item.protein, specifier: "%.1f")g")
+                                    .font(.system(size: 24, weight: .bold))
+                                Text("Protein")
+                                    .font(.caption)
+                            }
+                            .frame(maxWidth: .infinity)
+                            
+                            Divider().frame(height: 50)
+                            
+                            VStack(alignment: .center) {
+                                Text("\(item.carbs, specifier: "%.1f")g")
+                                    .font(.system(size: 24, weight: .bold))
+                                Text("Carbs")
+                                    .font(.caption)
+                            }
+                            .frame(maxWidth: .infinity)
+                            
+                            Divider().frame(height: 50)
+                            
+                            VStack(alignment: .center) {
+                                Text("\(item.fat, specifier: "%.1f")g")
+                                    .font(.system(size: 24, weight: .bold))
+                                Text("Fat")
+                                    .font(.caption)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .padding()
+                        .background(Color.gray.opacity(0.1))
+                        .cornerRadius(10)
+                        
+                        // Add a macro nutrient chart
+                        MacroNutrientChart(protein: item.protein, carbs: item.carbs, fat: item.fat)
+                            .frame(height: 200)
+                            .padding(.vertical)
+                        
+                        Spacer()
+                    }
+                    .padding(.horizontal)
+                } else {
+                    VStack {
+                        Spacer()
+                        Text("No nutrition information available")
+                            .font(.title2)
+                            .foregroundColor(.gray)
+                        Text("Scan a product barcode to view details")
+                            .font(.subheadline)
+                            .foregroundColor(.gray.opacity(0.8))
+                            .padding(.top, 5)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .padding()
+        }
+    }
+}
+
+struct MacroNutrientChart: View {
+    let protein: Double
+    let carbs: Double
+    let fat: Double
+    
+    private var total: Double {
+        protein + carbs + fat
+    }
+    
+    var body: some View {
+        VStack {
+            Text("Macro Nutrient Distribution")
+                .font(.headline)
+                .padding(.bottom, 10)
+            
+            if total > 0 {
+                HStack(alignment: .bottom, spacing: 30) {
+                    MacroBar(value: protein, total: total, color: .blue, label: "Protein")
+                    MacroBar(value: carbs, total: total, color: .green, label: "Carbs")
+                    MacroBar(value: fat, total: total, color: .orange, label: "Fat")
+                }
+            } else {
+                Text("No macro data available")
+                    .foregroundColor(.gray)
+            }
+        }
+    }
+}
+
+struct MacroBar: View {
+    let value: Double
+    let total: Double
+    let color: Color
+    let label: String
+    
+    private var percentage: Int {
+        Int((value / total) * 100)
+    }
+    
+    var body: some View {
+        VStack {
+            ZStack(alignment: .bottom) {
+                Rectangle()
+                    .frame(width: 60, height: 150)
+                    .foregroundColor(.gray.opacity(0.2))
+                
+                Rectangle()
+                    .frame(width: 60, height: total > 0 ? CGFloat(value / total) * 150 : 0)
+                    .foregroundColor(color)
+            }
+            .cornerRadius(8)
+            
+            Text("\(percentage)%")
+                .fontWeight(.bold)
+                .padding(.top, 5)
+            
+            Text(label)
+                .font(.caption)
+        }
+    }
+}
+
+// MARK: - Preview
+struct ContentView_Previews: PreviewProvider {
+    static var previews: some View {
+        ContentView()
+    }
+}
+
+/*
+IMPORTANT: You must add the following to your Info.plist file:
+
+<key>NSCameraUsageDescription</key>
+<string>This app needs camera access to scan barcodes for nutritional information.</string>
+
+To add this in Xcode:
+1. Open Info.plist
+2. Right-click and select "Add Row"
+3. Select "Privacy - Camera Usage Description"
+4. Set the value to: "This app needs camera access to scan barcodes for nutritional information."
+*/
